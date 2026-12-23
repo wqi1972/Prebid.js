@@ -4,6 +4,8 @@ import protoSpec from 'modules/NewsCorpPrebidAnalytics/log-prebid-events-newsiq.
 import { auctionBytes, encodePayload } from 'modules/NewsCorpPrebidAnalytics/encoder.js';
 import {
   getEidSources,
+  getPageParams,
+  getRequestFloorParams,
   getRequestParams,
   logEvent,
   MAX_BATCH_BYTES,
@@ -12,6 +14,15 @@ import {
   sendBatch,
   setEndPoint,
 } from 'modules/NewsCorpPrebidAnalytics/analytics.js';
+
+// send() logs through pbjs.getConfig. Run alone (gulp test --file), this spec's pbjs global has
+// none, so the suites that send add a stub and remove it afterwards.
+function stubPbjsGetConfig() {
+  window.pbjs = window.pbjs || {};
+  if (typeof window.pbjs.getConfig === 'function') return () => {};
+  window.pbjs.getConfig = () => false;
+  return () => { delete window.pbjs.getConfig; };
+}
 
 describe('newsCorpAnalyticsAdapter user ID sources', function () {
   const eids = [
@@ -90,7 +101,7 @@ describe('newsCorpAnalyticsAdapter user ID sources', function () {
 
 describe('newsCorpAnalyticsAdapter sendOnPageHide', function () {
   const endpoint = 'https://collector.example.test/pb/';
-  let clock, beacon, googletagBefore, visibility, xhrs;
+  let clock, restorePbjs, beacon, googletagBefore, visibility, xhrs;
 
   // utils.ajax uses window.XMLHttpRequest directly; record what it sends.
   class RecordingXhr {
@@ -123,6 +134,7 @@ describe('newsCorpAnalyticsAdapter sendOnPageHide', function () {
   }
 
   beforeEach(function () {
+    restorePbjs = stubPbjsGetConfig();
     googletagBefore = window.googletag;
     window.googletag = { pubads: () => ({ getSlots: () => [] }) };
     clock = sinon.useFakeTimers();
@@ -138,6 +150,7 @@ describe('newsCorpAnalyticsAdapter sendOnPageHide', function () {
     sinon.restore();
     clock.restore();
     window.googletag = googletagBefore;
+    restorePbjs();
   });
 
   it('is off by default: one XHR per burst of events, 100 ms after it', function () {
@@ -389,7 +402,7 @@ describe('newsCorpAnalyticsAdapter encoder', function () {
 describe('newsCorpAnalyticsAdapter includeNoBids', function () {
   const endpoint = 'https://collector.example.test/pb/';
   const Payload = ProtoBuf.loadJson(protoSpec).build('LogPrebidEventsNewsIQ');
-  let clock, googletagBefore, xhrs;
+  let clock, restorePbjs, googletagBefore, xhrs;
 
   class RecordingXhr {
     open(method, url) { Object.assign(this, { method, url }); }
@@ -412,6 +425,7 @@ describe('newsCorpAnalyticsAdapter includeNoBids', function () {
   }
 
   beforeEach(function () {
+    restorePbjs = stubPbjsGetConfig();
     googletagBefore = window.googletag;
     window.googletag = { pubads: () => ({ getSlots: () => [] }) };
     clock = sinon.useFakeTimers();
@@ -424,6 +438,7 @@ describe('newsCorpAnalyticsAdapter includeNoBids', function () {
     sinon.restore();
     clock.restore();
     window.googletag = googletagBefore;
+    restorePbjs();
   });
 
   it('sends nothing for noBid by default', function () {
@@ -458,5 +473,159 @@ describe('newsCorpAnalyticsAdapter includeNoBids', function () {
     noBid('other-1');
     const types = sentAuctions().map((a) => [a.msg_type, a.ad_units[0].bids[0].bid_id]);
     expect(types).to.deep.equal([[104, 'late-1'], [107, 'other-1']]);
+  });
+});
+
+describe('newsCorpAnalyticsAdapter includeFloors and pageParams', function () {
+  let googletagBefore;
+  beforeEach(function () {
+    googletagBefore = window.googletag;
+    window.googletag = { pubads: () => ({ getSlots: () => [] }) };
+  });
+  afterEach(function () {
+    window.googletag = googletagBefore;
+    setEndPoint({ options: {} });
+  });
+
+  const floorData = { modelVersion: 'realtorx-2027-01-05', location: 'fetch', fetchStatus: 'success', skipped: false };
+  const bid = {
+    adUnitCode: 'div-1',
+    bidId: 'b1',
+    bidder: 'ttd',
+    params: { siteId: '1' },
+    floorData,
+    getFloor() { return { floor: 0.75, currency: 'USD' }; },
+  };
+  const keys = (params) => params.map((p) => p.key);
+  const value = (params, key) => (params.find((p) => p.key === key) || {}).value;
+
+  it('sends no floor params by default', function () {
+    setEndPoint({ options: {} });
+    expect(keys(getRequestParams(bid))).to.not.include.members(['floor', 'floor_model']);
+  });
+
+  it('sends the auction floor state and the bidder floor when includeFloors is true', function () {
+    setEndPoint({ options: { includeFloors: true } });
+    const params = getRequestParams(bid);
+    expect(value(params, 'floor_model')).to.equal('realtorx-2027-01-05');
+    expect(value(params, 'floor_location')).to.equal('fetch');
+    expect(value(params, 'floor_fetch')).to.equal('success');
+    expect(value(params, 'floor_skipped')).to.equal(undefined);
+    expect(value(params, 'floor')).to.equal('0.75');
+  });
+
+  it('marks a skipped auction and survives a getFloor that throws', function () {
+    const params = getRequestFloorParams({
+      floorData: { ...floorData, skipped: true },
+      getFloor() { throw new Error('boom'); },
+    });
+    expect(value(params, 'floor_skipped')).to.equal('true');
+    expect(value(params, 'floor')).to.equal(undefined);
+  });
+
+  it('sends nothing without the floors module', function () {
+    expect(getRequestFloorParams({ adUnitCode: 'div-1' })).to.deep.equal([]);
+  });
+
+  it('adds pageParams to every bid request, from an object or a function', function () {
+    setEndPoint({ options: { pageParams: { hb_test: 'v3' } } });
+    expect(value(getRequestParams(bid), 'hb_test')).to.equal('v3');
+    let cohort = 'v1';
+    setEndPoint({ options: { pageParams: () => ({ hb_test: cohort }) } });
+    cohort = 'v6';
+    expect(value(getRequestParams(bid), 'hb_test')).to.equal('v6');
+  });
+
+  it('drops pageParams that are not strings, and a function that throws', function () {
+    setEndPoint({ options: { pageParams: { hb_test: undefined, n: 3, ok: 'yes' } } });
+    expect(getPageParams()).to.deep.equal([{ key: 'ok', value: 'yes' }]);
+    setEndPoint({ options: { pageParams: () => { throw new Error('boom'); } } });
+    expect(getPageParams()).to.deep.equal([]);
+  });
+});
+
+describe('newsCorpAnalyticsAdapter includeRejectedBids', function () {
+  const endpoint = 'https://collector.example.test/pb/';
+  const Payload = ProtoBuf.loadJson(protoSpec).build('LogPrebidEventsNewsIQ');
+  let clock, googletagBefore, restorePbjs, xhrs;
+
+  class RecordingXhr {
+    open(method, url) { Object.assign(this, { method, url }); }
+    setRequestHeader() {}
+    send(body) { this.requestBody = body; xhrs.push(this); }
+  }
+
+  function rejected() {
+    logEvent({
+      eventType: 'bidRejected',
+      data: {
+        auctionId: 'rj-auction',
+        adUnitCode: 'div-1',
+        adId: 'ad-1',
+        requestId: 'req-1',
+        bidder: 'ttd',
+        cpm: 0.62,
+        requestTimestamp: 1000,
+        responseTimestamp: 1300,
+        rejectionReason: 'Bid does not meet price floor',
+        floorData: { floorValue: 0.75, floorRule: 'srp|desktop|div-gpt-ad-lb1', cpmAfterAdjustments: 0.62 },
+      },
+    });
+  }
+
+  function sentAuctions() {
+    send();
+    return xhrs
+      .filter((r) => r.url === endpoint)
+      .flatMap((r) => Payload.decode(r.requestBody).auctions);
+  }
+
+  beforeEach(function () {
+    restorePbjs = stubPbjsGetConfig();
+    googletagBefore = window.googletag;
+    window.googletag = { pubads: () => ({ getSlots: () => [] }) };
+    clock = sinon.useFakeTimers();
+    xhrs = [];
+    sinon.stub(window, 'XMLHttpRequest').value(RecordingXhr);
+  });
+  afterEach(function () {
+    send();
+    setEndPoint({ options: {} });
+    sinon.restore();
+    clock.restore();
+    window.googletag = googletagBefore;
+    restorePbjs();
+  });
+
+  it('sends nothing for bidRejected by default', function () {
+    setEndPoint({ options: { endpoint } });
+    rejected();
+    expect(sentAuctions()).to.have.length(0);
+  });
+
+  it('sends a Bid_Rejected message with the price, reason and floor when the options are on', function () {
+    setEndPoint({ options: { endpoint, includeRejectedBids: true, includeFloors: true } });
+    rejected();
+    const auctions = sentAuctions();
+    expect(auctions).to.have.length(1);
+    expect(auctions[0].msg_type).to.equal(108);
+    const unit = auctions[0].ad_units[0];
+    expect(unit.bids[0].bidder_code).to.equal('ttd');
+    expect(unit.bids[0].price).to.equal(0.62);
+    expect(unit.bids[0].status_code).to.equal(14);
+    const params = Object.fromEntries(unit.params.map((p) => [p.key, p.value]));
+    expect(params.rejectionReason).to.equal('Bid does not meet price floor');
+    expect(params.requestId).to.equal('req-1');
+    expect(params.floor_value).to.equal('0.75');
+    expect(params.floor_rule).to.equal('srp|desktop|div-gpt-ad-lb1');
+  });
+
+  it('keeps a $0 rejected bid as rejected, not a no-bid', function () {
+    setEndPoint({ options: { endpoint, includeRejectedBids: true } });
+    logEvent({
+      eventType: 'bidRejected',
+      data: { auctionId: 'rj', adUnitCode: 'div-1', adId: 'ad-0', bidder: 'ix', cpm: 0, requestTimestamp: 1, rejectionReason: 'x' },
+    });
+    expect(sentAuctions()[0].ad_units[0].bids[0].status_code).to.equal(14);
   });
 });
